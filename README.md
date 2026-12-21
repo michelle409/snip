@@ -2,7 +2,6 @@
 
 A SaaS URL shortener where companies sign up by email domain, organize links in workspaces, control access with four roles, and track every click. Built with FastAPI, PostgreSQL, Redis, and Next.js.
 
-> Built as part of the SRM Alpha 300 program (Category A).
 
 ## Features
 
@@ -387,6 +386,4 @@ snip-frontend/
 
 Breaking point at 1,000 concurrent users. 4 Uvicorn workers, async SQLAlchemy + Redis Lua script, fire-and-forget click writes.
 
-## License
 
-MIT
