@@ -1,6 +1,6 @@
 # Snip — Multi-tenant Team Link Shortener
 
-A SaaS URL shortener where companies sign up by email domain, organize links in workspaces, control access with four roles, and track every click. Built with FastAPI, PostgreSQL, Redis, and Next.js.
+A SaaS URL shortener where companies sign up by email domain, organize links in workspaces, control access with four roles, and track every click. Built with FastAPI, PostgreSQL, Redis, RabbitMQ, and Next.js.
 
 
 ## Features
@@ -25,16 +25,41 @@ A SaaS URL shortener where companies sign up by email domain, organize links in 
 - Coordinators create workspaces and manage people
 - Short link creation with auto-generated 7-char base62 codes or custom aliases
 - Destination URL editable anytime (short code never changes, QR stays valid)
-- Soft delete with 30-day auto-purge (deleted links return 410 Gone)
+- Soft delete with 30-day auto-purge via delayed RabbitMQ message (deleted links return 410 Gone)
 - Per-link sharing with individual Viewers (Option B, with expiry)
 
 **Redirect (the hot path)**
 - Public redirect: `GET /{code}` returns 302 with no login required
 - Redis cache lookup via atomic Lua script (HGETALL + dual rate limit in one call)
-- Fire-and-forget click recording (`asyncio.create_task`, response sent before INSERT)
+- Click recording via RabbitMQ queue (response sent before INSERT)
 - Per-IP and per-link rate limiting (INCR + EXPIRE, returns 429 with Retry-After)
 - Preview page on `/{code}+`
 - 404 for unknown codes, 410 Gone for trashed links
+
+**Message queues (RabbitMQ)**
+- 3 exchanges: `snip.clicks` (direct), `snip.events` (topic), `snip.delay` (direct, TTL-based)
+- 6 workers: click writer, report builder, notification writer, email sender, audit logger, trash eraser
+- Idempotent consumers via `processed_events` table (`INSERT ON CONFLICT DO NOTHING`)
+- Persistent messages with UUID-based event envelope (`event_id`, `type`, `occurred_at`, `payload`)
+- Priority queues for email (OTP at priority 9, digests at priority 1)
+- Email retry with exponential backoff (+10s, +1m, +10m) via TTL retry queues, then DLQ after attempt 4
+- Delayed trash erasure: 30-day TTL dead-lettering from `snip.delay` to `trash.erase`
+- Topic pub/sub: one `link.shared` event fans out to email, notification, and audit queues
+
+**Reports**
+- Async report generation via RabbitMQ (`POST /reports` returns 202)
+- Background worker aggregates click data per link with date range filtering
+- CSV report with download endpoint, auto-expires after 7 days (410 Gone after expiry)
+- Retry failed reports (`POST /reports/{id}/retry`)
+
+**Notifications**
+- In-app notification feed with unread indicators
+- Preference matrix: per-event-type toggle for in-app and email channels
+- Mark all as read
+
+**Idempotency**
+- `Idempotency-Key` header on `POST /links` and `POST /reports`
+- Same key within 24h returns cached response (status + body)
 
 **QR codes**
 - QR encodes the short link, not the destination (so printed QR codes survive URL changes)
@@ -59,6 +84,11 @@ graph TB
 
     subgraph Backend
         API[FastAPI :8000]
+        Workers[6 Workers]
+    end
+
+    subgraph Messaging
+        RMQ[RabbitMQ :5672<br/>3 exchanges, 8+ queues]
     end
 
     subgraph Data
@@ -76,6 +106,11 @@ graph TB
     Next -->|HTTP| API
     Visitor -->|GET /code → 302| API
 
+    API -->|publish| RMQ
+    RMQ -->|consume| Workers
+    Workers -->|write| PG
+    Workers -->|send| Mail
+
     API -->|async SQLAlchemy| PG
     API -->|aioredis + Lua| Redis
     API -->|OIDC + PKCE| Google
@@ -88,13 +123,13 @@ graph TB
 | Layer | Directory | Responsibility |
 |-------|-----------|----------------|
 | Routes | `app/api/v1/endpoints/` | Request validation, HTTP responses |
-| Services | `app/services/` | Business logic (cache, OTP, email, QR, rate limiting) |
-| Models | `app/models/` | SQLAlchemy ORM (10 tables) |
+| Services | `app/services/` | Business logic (cache, OTP, email, QR, rate limiting, RabbitMQ) |
+| Workers | `app/workers/` | Queue consumers (clicks, reports, email, notifications, audit, trash) |
+| Models | `app/models/` | SQLAlchemy ORM (15 tables) |
 | Schemas | `app/schemas/` | Pydantic request/response validation |
-| Core | `app/core/` | Config, security (JWT, bcrypt), permissions, dependencies |
+| Core | `app/core/` | Config, security (JWT, bcrypt), permissions, dependencies, idempotency |
 | Database | `app/database/` | Async engine, session factory |
 | Migrations | `app/alembic/` | Schema version history |
-| Scripts | `app/scripts/` | Maintenance jobs (30-day trash cleanup) |
 
 ## Flows
 
@@ -150,14 +185,15 @@ sequenceDiagram
     API-->>U: 200 {token, role, must_set_password}
 ```
 
-### Redirect (hot path)
+### Redirect with queue-based click recording
 
 ```mermaid
 sequenceDiagram
     participant V as Visitor
     participant API as FastAPI
     participant R as Redis
-    participant DB as PostgreSQL
+    participant RMQ as RabbitMQ
+    participant W as Click Writer
 
     V->>API: GET /diwali-mix
     API->>R: EVALSHA redirect.lua<br/>(HGETALL + rate limit check)
@@ -173,14 +209,16 @@ sequenceDiagram
         API-->>V: 429 + Retry-After
     else Allowed
         R-->>API: {destination_url, link_id}
-        API->>API: asyncio.create_task(write_click)
+        API->>RMQ: publish click to snip.clicks
         API-->>V: 302 Location: destination_url
         Note right of API: Response sent BEFORE click INSERT
-        API->>DB: INSERT click (fire-and-forget)
+        RMQ->>W: deliver from clicks.write queue
+        W->>W: idempotency check (processed_events)
+        W-->>DB: INSERT click row
     end
 ```
 
-### Link create (dual write)
+### Link create (dual write + event fan-out)
 
 ```mermaid
 sequenceDiagram
@@ -188,15 +226,44 @@ sequenceDiagram
     participant API as FastAPI
     participant DB as PostgreSQL
     participant R as Redis
+    participant RMQ as RabbitMQ
 
     U->>API: POST /workspaces/{id}/links {destination_url}
     API->>API: check RBAC (member+ in workspace)
+    API->>API: check Idempotency-Key (if present)
     API->>API: generate 7-char base62 code
     API->>DB: INSERT link row
     API->>DB: COMMIT
     API->>R: HSET link:{code} (destination, preview, rate limits)
     Note right of R: Dual write: Postgres first, then Redis cache
+    API->>RMQ: publish link.created to snip.events (topic)
+    RMQ-->>Audit: audit.write queue
     API-->>U: 201 {link}
+```
+
+### Report generation (async via queue)
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant API as FastAPI
+    participant DB as PostgreSQL
+    participant RMQ as RabbitMQ
+    participant W as Report Builder
+
+    U->>API: POST /reports {workspace_id, date_range, format}
+    API->>DB: INSERT report (status=pending)
+    API->>RMQ: publish to reports.build queue
+    API-->>U: 202 {report_id, status: pending}
+
+    RMQ->>W: deliver message
+    W->>DB: aggregate clicks by link in date range
+    W->>W: generate CSV
+    W->>DB: UPDATE report (status=done, file_url, expires_at)
+
+    U->>API: GET /reports/{id}/download
+    API->>DB: check status=done and not expired
+    API-->>U: 200 CSV file
 ```
 
 ### Google OAuth (PKCE)
@@ -228,13 +295,40 @@ sequenceDiagram
     end
 ```
 
+## RabbitMQ topology
+
+```
+snip.clicks (direct exchange)
+  └── clicks.write ──► click_writer (prefetch 200)
+
+snip.events (topic exchange)
+  ├── link.shared ──► email.send (priority queue, max 10)
+  ├── link.shared ──► notify.inapp ──► notification_worker
+  ├── *.* ──────────► audit.write ──► audit_worker
+  └── user.invited ─► email.send
+
+snip.delay (direct exchange, x-message-ttl: 30 days)
+  └── (dead letter) ──► trash.erase ──► erase_worker
+
+reports.build (default exchange, direct routing)
+  └── report_builder
+
+email retry chain:
+  email.retry.10s → (10s TTL) → email.send
+  email.retry.1m  → (1m TTL)  → email.send
+  email.retry.10m → (10m TTL) → email.send
+  attempt 4+ → email.dlq (dead letter queue)
+```
+
 ## Data model
 
-10 tables in two groups:
+15 tables in four groups:
 
 **Hierarchy:** `tenants` → `users` + `workspaces` → `workspace_memberships` → `links` → `clicks` + `link_shares`
 
 **Auth machinery:** `otps`, `magic_link_tokens`, `audit_logs`
+
+**Queue infrastructure:** `processed_events`, `reports`, `notifications`, `notification_prefs`, `email_log`, `idempotency_keys`
 
 See [`schema_design.md`](schema_design.md) for the full schema with constraints and design rationale.
 
@@ -250,6 +344,10 @@ See [`schema_design.md`](schema_design.md) for the full schema with constraints 
 | Share link with Viewer | — | yes | own only | — |
 | See click stats | — | yes | yes | yes |
 | Restore from trash | — | yes | own only | — |
+| Generate reports | — | yes | yes | — |
+| View notifications | yes | yes | yes | yes |
+| View email logs | yes (admin only) | — | — | — |
+| Retry failed emails | yes (admin only) | — | — | — |
 
 ## Tech stack
 
@@ -258,6 +356,7 @@ See [`schema_design.md`](schema_design.md) for the full schema with constraints 
 | Backend | Python 3.12, FastAPI, Uvicorn |
 | Database | PostgreSQL 16, async SQLAlchemy 2.0, Alembic |
 | Cache | Redis 7, aioredis, Lua scripting |
+| Message queue | RabbitMQ 3.13, aio-pika |
 | Frontend | Next.js 16, React, Tailwind CSS v4, Framer Motion |
 | Auth | JWT (python-jose), bcrypt (passlib), Google OIDC + PKCE |
 | QR codes | qrcode + Pillow, MinIO (S3-compatible storage) |
@@ -272,6 +371,7 @@ See [`schema_design.md`](schema_design.md) for the full schema with constraints 
 - Node.js 20+
 - PostgreSQL 16+
 - Redis 7+
+- RabbitMQ 3.13+
 - Mailpit (for dev email)
 - MinIO (for QR storage)
 
@@ -283,7 +383,7 @@ python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 
-# start postgres and redis, then:
+# start postgres, redis, and rabbitmq, then:
 alembic upgrade head
 
 # set environment variables
@@ -296,6 +396,19 @@ uvicorn app.main:app --reload --port 8000
 ```
 
 API docs at [http://localhost:8000/docs](http://localhost:8000/docs)
+
+### Workers
+
+Each worker runs as a separate process:
+
+```bash
+python -m app.workers.click_writer
+python -m app.workers.report_builder
+python -m app.workers.email_worker
+python -m app.workers.notification_worker
+python -m app.workers.audit_worker
+python -m app.workers.erase_worker
+```
 
 ### Frontend
 
@@ -324,34 +437,47 @@ application/
 │   ├── api/v1/endpoints/
 │   │   ├── auth.py                      # signup, login, OTP verify, password reset
 │   │   ├── google_oauth.py              # Google OIDC + PKCE callback
-│   │   ├── links.py                     # CRUD + dual write (Postgres + Redis)
-│   │   ├── redirects.py                 # GET /{code} hot path
+│   │   ├── links.py                     # CRUD + dual write + idempotency
+│   │   ├── redirects.py                 # GET /{code} hot path + publish to queue
 │   │   ├── workspaces.py                # workspace CRUD
 │   │   ├── users.py                     # admin user management
-│   │   ├── invites.py                   # magic-link invites
-│   │   ├── sharing.py                   # per-link Viewer sharing
+│   │   ├── invites.py                   # magic-link invites + event publish
+│   │   ├── sharing.py                   # per-link Viewer sharing + event publish
 │   │   ├── analytics.py                 # click stats
-│   │   └── qr_codes.py                  # QR generation
+│   │   ├── qr_codes.py                  # QR generation
+│   │   ├── reports.py                   # POST /reports (202) + download + retry
+│   │   ├── notifications.py             # feed, mark read, preferences
+│   │   └── admin_emails.py              # admin-only email log + retry
 │   ├── core/
-│   │   ├── config.py                    # DB URL, secrets, rate limits
+│   │   ├── config.py                    # DB URL, secrets, rate limits, TRASH_TTL_MS
 │   │   ├── security.py                  # JWT, bcrypt, magic link tokens
 │   │   ├── dependencies.py              # get_current_user (JWT decode + DB check)
-│   │   └── permissions.py               # RBAC enforcement
-│   ├── models/                          # 10 SQLAlchemy models
+│   │   ├── permissions.py               # RBAC enforcement
+│   │   └── idempotency.py               # Idempotency-Key header dependency
+│   ├── models/                          # 15 SQLAlchemy models
 │   ├── schemas/                         # Pydantic request/response models
 │   ├── services/
 │   │   ├── cache.py                     # Redis dual-write (cache_link, check_and_redirect)
 │   │   ├── redirect.lua                 # Atomic Lua: HGETALL + rate limit in one call
-│   │   ├── otp_service.py               # OTP generate + verify
+│   │   ├── rabbitmq.py                  # RabbitMQ connection, topology, publish helpers
+│   │   ├── otp_service.py               # OTP generate + verify (routes via email queue)
 │   │   ├── email_service.py             # HTML email rendering + SMTP
 │   │   ├── qr_service.py                # QR code generation
-│   │   └── rate_limit_service.py         # rate limit helpers
+│   │   └── rate_limit_service.py        # rate limit helpers
+│   ├── workers/
+│   │   ├── click_writer.py              # clicks.write consumer (prefetch 200, idempotent)
+│   │   ├── report_builder.py            # reports.build consumer (CSV generation)
+│   │   ├── email_worker.py              # email.send consumer (priority, retry, .invalid rejection)
+│   │   ├── notification_worker.py       # notify.inapp consumer
+│   │   ├── audit_worker.py              # audit.write consumer
+│   │   └── erase_worker.py              # trash.erase consumer (checks restore before delete)
 │   ├── database/
 │   │   └── session.py                   # async engine, session factory, get_db
-│   ├── alembic/                         # migration versions
-│   └── scripts/
-│       └── cleanup_deleted_links.py     # 30-day trash purge
+│   └── alembic/                         # migration versions
+├── tests/
+│   └── test_module4.py                  # 11 integration tests for AC14-AC24
 ├── schema_design.md                     # full schema docs with rationale
+├── MODULE4_LAB_REPORT.md                # lab report with measured results
 ├── load_test.py                         # async load testing script
 └── alembic.ini
 
@@ -363,13 +489,18 @@ snip-frontend/
 │   ├── signup/page.tsx
 │   ├── auth/google/callback/page.tsx    # OAuth callback handler
 │   └── dashboard/
+│       ├── DashboardShell.tsx            # shared dashboard shell component
 │       ├── layout.tsx                   # sidebar + RBAC nav filtering
 │       ├── page.tsx                     # workspaces list
 │       ├── invite/page.tsx              # admin-only invite form
 │       ├── users/page.tsx               # admin-only user management
 │       ├── shared/page.tsx              # "shared with me" view
+│       ├── reports/page.tsx             # report generation + download
+│       ├── notifications/page.tsx       # notification feed + preferences
+│       ├── admin/emails/page.tsx        # admin-only email log + retry
 │       └── w/[workspaceId]/
 │           ├── links/page.tsx           # link list + create
+│           ├── trash/page.tsx           # soft-deleted links
 │           └── people/page.tsx          # workspace members
 ├── lib/api.ts                           # API client, token management
 └── package.json
@@ -384,6 +515,4 @@ snip-frontend/
 | 200 | 4,322 | 47.9 ms |
 | 1,000 | 3,109 | 597.6 ms |
 
-Breaking point at 1,000 concurrent users. 4 Uvicorn workers, async SQLAlchemy + Redis Lua script, fire-and-forget click writes.
-
-
+Breaking point at 1,000 concurrent users. 4 Uvicorn workers, async SQLAlchemy + Redis Lua script, queue-based click writes.

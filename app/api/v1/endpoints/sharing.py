@@ -7,6 +7,7 @@ from ....database.session import get_db
 from ....core.dependencies import get_current_user
 from ....core.permissions import require_workspace_access
 from ....schemas import ShareLinkRequest
+from ....services.rabbitmq import publish
 from .links import get_link_or_404, can_edit
 
 router = APIRouter()
@@ -46,4 +47,16 @@ async def share_link(link_id: int, data: ShareLinkRequest, current_user: dict = 
             link_id=link_id, user_id=target.id, shared_by=current_user["user_id"], expires_at=expires_at,
         ))
     await db.commit()
+
+    await publish(
+        "snip.events",
+        "link.shared",
+        {
+            "link_id": link_id,
+            "link_code": link.code,
+            "target_user_id": target.id,
+            "actor_email": current_user.get("email", ""),
+            "workspace_id": link.workspace_id,
+        },
+    )
     return {"message": f"Shared with {target.email}", "expires_at": expires_at}

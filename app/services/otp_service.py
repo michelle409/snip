@@ -5,10 +5,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import HTTPException
 from .. import models
 from ..core.security import hash_password, verify_password
-from .email_service import send_email, render_email_html
+from .email_service import render_email_html
+from .rabbitmq import publish
 
 
-async def generate_and_send_otp(db: AsyncSession, user, purpose: str, subject: str, body_prefix: str):
+async def generate_and_send_otp(
+    db: AsyncSession,
+    user,
+    purpose: str,
+    subject: str,
+    body_prefix: str,
+) -> None:
     otp_code = str(secrets.randbelow(900000) + 100000)
     otp_hash = hash_password(otp_code)
 
@@ -25,18 +32,33 @@ async def generate_and_send_otp(db: AsyncSession, user, purpose: str, subject: s
     plain_body = f"{body_prefix} {otp_code}. It expires in 10 minutes."
     html_body = render_email_html(
         heading="Your verification code",
-        message=f"{body_prefix} <strong style='color:#ffffff; font-size:22px; letter-spacing:4px;'>{otp_code}</strong><br>It expires in 10 minutes."
+        message=(
+            f"{body_prefix} "
+            f"<strong style='color:#ffffff; font-size:22px; letter-spacing:4px;'>{otp_code}</strong>"
+            "<br>It expires in 10 minutes."
+        ),
     )
 
-    send_email(
-        to_email=user.email,
-        subject=plain_subject,
-        body=plain_body,
-        html=html_body,
+    # Publish via queue with priority=9 so OTP emails jump the queue (AC21)
+    await publish(
+        "",
+        "email.send",
+        {
+            "to_email": user.email,
+            "subject": plain_subject,
+            "body": plain_body,
+            "html": html_body,
+        },
+        priority=9,
     )
 
 
-async def verify_otp(db: AsyncSession, user, purpose: str, submitted_code: str):
+async def verify_otp(
+    db: AsyncSession,
+    user,
+    purpose: str,
+    submitted_code: str,
+) -> None:
     result = await db.execute(
         select(models.Otp)
         .filter(models.Otp.user_id == user.id, models.Otp.purpose == purpose)

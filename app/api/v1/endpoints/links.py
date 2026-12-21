@@ -4,15 +4,17 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Header
 from .... import models
 from ....database.session import get_db
 from ....core.dependencies import get_current_user
 from ....core.permissions import require_workspace_access
 from ....core.config import BASE_URL
+from ....core.idempotency import check_idempotency, save_idempotency
 from ....schemas import CreateLinkRequest, UpdateLinkRequest
 from ....services.qr_service import generate_and_store_qr
 from ....services.cache import cache_link, delete_cached_link, restore_cached_link
+from ....services.rabbitmq import publish_to_trash_delay
 
 router = APIRouter()
 CODE_ALPHABET = string.ascii_lowercase + string.digits
@@ -71,7 +73,17 @@ async def require_link_read_access(db: AsyncSession, current_user: dict, link: m
 
 
 @router.post("/workspaces/{workspace_id}/links")
-async def create_link(workspace_id: int, data: CreateLinkRequest, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def create_link(
+    workspace_id: int,
+    data: CreateLinkRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+):
+    cached = await check_idempotency(db, idempotency_key, current_user["user_id"], "POST /links")
+    if cached is not None:
+        return cached
+
     workspace, role = await require_workspace_access(db, current_user, workspace_id)
     if role == "viewer":
         raise HTTPException(status_code=403, detail="Viewers cannot create links")
@@ -96,10 +108,12 @@ async def create_link(workspace_id: int, data: CreateLinkRequest, current_user: 
 
     generate_and_store_qr(link.code)
 
-    return {
+    response = {
         "id": link.id, "code": link.code, "short_url": f"{BASE_URL}/{link.code}",
         "destination_url": link.destination_url, "title": link.title, "clicks": 0,
     }
+    await save_idempotency(db, idempotency_key, current_user["user_id"], "POST /links", response)
+    return response
 
 
 @router.get("/workspaces/{workspace_id}/links")
@@ -198,9 +212,11 @@ async def delete_link(link_id: int, current_user: dict = Depends(get_current_use
     if not can_edit(role, link, current_user):
         raise HTTPException(status_code=403, detail="You can only delete links you own")
 
+    link_code = link.code
     link.deleted_at = func.now()
     await db.commit()
-    await delete_cached_link(link.code)
+    await delete_cached_link(link_code)
+    await publish_to_trash_delay(link_id, link_code)
     return {"message": "Link moved to trash"}
 
 

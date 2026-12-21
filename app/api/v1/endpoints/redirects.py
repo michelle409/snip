@@ -1,27 +1,17 @@
 import hashlib
-import asyncio
 from typing import Optional
-from sqlalchemy.orm import Session
 from fastapi import APIRouter, Request
-from fastapi.responses import RedirectResponse, HTMLResponse, JSONResponse
 from .... import models
 from ....database.session import AsyncSessionLocal
+from fastapi.responses import RedirectResponse, HTMLResponse, JSONResponse
 from sqlalchemy import select
 from ....core.config import BASE_URL, LINK_WINDOW_SECONDS
 from ....services.cache import check_and_redirect
+from ....services.rabbitmq import publish_click
 
 router = APIRouter()
 
-async def _write_click(link_id: int, referrer: str, device: str, ip_hash: str):
-    async with AsyncSessionLocal() as db:
-        click = models.Click(
-            link_id=link_id,
-            referrer=referrer,
-            device=device,
-            ip_hash=ip_hash,
-        )
-        db.add(click)
-        await db.commit()
+
 
 
 def not_found_page(code: str) -> HTMLResponse:
@@ -126,14 +116,14 @@ async def redirect_or_preview(code: str, request: Request):
             headers={"Retry-After": str(LINK_WINDOW_SECONDS)},
         )
 
-    # fire-and-forget: click INSERT happens in background thread
+    # publish click to RabbitMQ — worker writes to Postgres
     ip_hash = hashlib.sha256(ip.encode()).hexdigest()
-    asyncio.create_task(_write_click(
+    await publish_click(
         int(result["link_id"]),
         request.headers.get("referer"),
         request.headers.get("user-agent"),
         ip_hash,
-    ))
+    )
 
     print(f"[REDIRECT] Redirecting to: {result['destination_url']}")
     return RedirectResponse(url=result["destination_url"], status_code=302)

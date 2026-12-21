@@ -8,7 +8,7 @@ from .core.config import CORS_ORIGINS
 from .api.v1.endpoints import (
     auth, users, invites, workspaces,
     links, qr_codes, analytics, sharing,
-    google_oauth, redirects,
+    google_oauth, reports, notifications, admin_emails, redirects,
 )
 
 app = FastAPI()
@@ -31,4 +31,7 @@ app.include_router(qr_codes.router)
 app.include_router(analytics.router)
 app.include_router(sharing.router)
 app.include_router(google_oauth.router)
+app.include_router(reports.router)
+app.include_router(notifications.router)
+app.include_router(admin_emails.router)
 app.include_router(redirects.router)  # wildcard /{code} must be last

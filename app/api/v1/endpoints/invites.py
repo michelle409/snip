@@ -8,7 +8,8 @@ from ....core.dependencies import get_current_user
 from ....core.security import hash_password, verify_password, generate_magic_link_token
 from ....core.config import FRONTEND_BASE_URL
 from ....schemas import AddUserRequest, AcceptInviteRequest
-from ....services.email_service import send_email, render_email_html
+from ....services.email_service import render_email_html
+from ....services.rabbitmq import publish
 
 router = APIRouter()
 
@@ -43,16 +44,25 @@ async def invite_user(data: AddUserRequest, current_user: dict = Depends(get_cur
     await db.commit()
 
     invite_url = f"{FRONTEND_BASE_URL}/invite/accept?token={plain_token}"
-    send_email(
-        to_email=new_user.email,
-        subject="You're invited to join Snip",
-        body=f"Click this link to set your password: {invite_url}",
-        html=render_email_html(
-            heading="You're invited to join Snip",
-            message="You've been invited to join a workspace on Snip. Click below to set your password and activate your account.",
-            button_text="Set your password",
-            button_url=invite_url,
-        ),
+    await publish(
+        "",
+        "email.send",
+        {
+            "to_email": new_user.email,
+            "subject": "You're invited to join Snip",
+            "body": f"Click this link to set your password: {invite_url}",
+            "html": render_email_html(
+                heading="You're invited to join Snip",
+                message="You've been invited to join a workspace on Snip. Click below to set your password and activate your account.",
+                button_text="Set your password",
+                button_url=invite_url,
+            ),
+        },
+    )
+    await publish(
+        "snip.events",
+        "user.invited",
+        {"user_id": new_user.id, "email": new_user.email, "tenant_id": current_user["tenant_id"]},
     )
     return {"message": f"Invite sent to {new_user.email}"}
 
@@ -159,16 +169,20 @@ async def resend_invite(user_id: int, current_user: dict = Depends(get_current_u
     await db.commit()
 
     invite_url = f"{FRONTEND_BASE_URL}/invite/accept?token={plain_token}"
-    send_email(
-        to_email=user.email,
-        subject="You're invited to join Snip (new link)",
-        body=f"Click this link to set your password: {invite_url}",
-        html=render_email_html(
-            heading="You're invited to join Snip",
-            message="Here is a fresh invite link. Your previous invite link no longer works.",
-            button_text="Set your password",
-            button_url=invite_url,
-        ),
+    await publish(
+        "",
+        "email.send",
+        {
+            "to_email": user.email,
+            "subject": "You're invited to join Snip (new link)",
+            "body": f"Click this link to set your password: {invite_url}",
+            "html": render_email_html(
+                heading="You're invited to join Snip",
+                message="Here is a fresh invite link. Your previous invite link no longer works.",
+                button_text="Set your password",
+                button_url=invite_url,
+            ),
+        },
     )
     return {"message": f"New invite sent to {user.email}"}
 

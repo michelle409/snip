@@ -22,3 +22,5 @@ IP_WINDOW_SECONDS = 60
 FRONTEND_BASE_URL = os.getenv("FRONTEND_BASE_URL", "http://localhost:3000")
 BASE_URL = "http://localhost:8000"
 CORS_ORIGINS = ["http://localhost:3000"]
+
+TRASH_TTL_MS = int(os.getenv("TRASH_TTL_MS", "2592000000"))  # 30 days default
