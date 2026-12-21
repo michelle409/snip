@@ -61,6 +61,49 @@ Records every sensitive action an admin takes on a user, for traceability. Scope
 - `created_at`: when the action happened. Generalized name instead of disabled_at, same reasoning as action.
 
 
+## otps
+Stores one-time 6-digit codes sent by email. Used for signup verification, email sign-in, and password reset.
+
+| column       | type      | constraints                                              |
+|--------------|-----------|-------------------------------------------------------------|
+| id           | integer   | primary key                                                  |
+| user_id      | integer   | not null, foreign key references users(id)                   |
+| purpose      | text      | not null (e.g. signup_verification, login, password_reset)  |
+| code_hash    | text      | not null                                                      |
+| attempts     | integer   | not null, default 0                                           |
+| expires_at   | timestamp | not null                                                      |
+| created_at   | timestamp | not null, default now()                                       |
+
+**Why:**
+- `user_id`: links this code to a specific person. Foreign key, since every OTP is tied to someone's account.
+- `purpose`: same generalization pattern as audit_log.action, one table covers signup verification, login, and password reset instead of 3 separate tables.
+- `code_hash`: we hash the 6-digit code before storing it, same reasoning as password_hash, if the database leaks, nobody can read valid codes straight out of it.
+- `attempts`: counts how many wrong guesses have been made. Your PDF says "5 wrong tries cancel the code", so this column lets you enforce that, increment on each wrong guess, reject once it hits 5.
+- `expires_at`: enforces the 10-minute window. Checked the same way as JWT's exp, if now is past expires_at, reject the code.
+- `created_at`: when the code was generated, mainly for audit/debugging.
+
+## magic_link_tokens
+Stores single-use tokens embedded in emailed links. Used for inviting new users and for password reset links.
+
+| column       | type      | constraints                                              |
+|--------------|-----------|-------------------------------------------------------------|
+| id           | integer   | primary key                                                  |
+| user_id      | integer   | not null, foreign key references users(id)                   |
+| purpose      | text      | not null (e.g. invite, password_reset)                      |
+| token_hash   | text      | not null                                                      |
+| used         | boolean   | not null, default false                                       |
+| expires_at   | timestamp | not null                                                      |
+| created_at   | timestamp | not null, default now()                                       |
+
+**Why:**
+- `user_id`: which account this link belongs to.
+- `purpose`: same pattern, one table for both invite links and reset links.
+- `token_hash`: the actual token in the URL (like `?token=8c1f...e27a` from your PDF) is a long random string, we store only its hash, same reasoning as passwords and OTP codes, never store the raw secret.
+- `used`: a magic link works exactly once. Once clicked and consumed, flip this to true, so a second click of the same link fails even before checking expiry.
+- `expires_at`: enforces the 24h/48h/7d window for invites, or 30 minutes for password reset links, per your PDF.
+- `created_at`: audit trail.
+
+
 ## API Contracts
 ## POST /signup
 Creates a new workspace and its first admin user.
@@ -320,3 +363,72 @@ Issues a new temporary password for a user. Admin-only. Used for "Reset password
 9. Backend inserts audit_log row (action = 'reset_password', actor_user_id, target_user_id, workspace_id).
 10. Steps 7-9 run in one transaction.
 11. Backend returns 200 with the plain temp password shown ONLY this once (since only the hash is stored afterward, it can never be retrieved again).
+
+## POST /otp/request
+Generates and emails a 6-digit OTP for a given purpose (signup_verification or password_reset).
+
+**Request body:**
+```json
+{
+  "email": "string",
+  "purpose": "signup_verification | password_reset"
+}
+```
+
+**Response body (success):**
+```json
+{
+  "message": "Code sent to your email"
+}
+```
+
+**Status codes:**
+- `200 OK`: code generated and emailed
+- `404 Not Found`: no user with this email (only for password_reset purpose; for signup this might not apply yet depending on your flow)
+- `429 Too Many Requests`: more than 3 codes requested for this user+purpose in the last hour
+
+**Working:**
+1. User submits their email (and implicitly, the purpose, based on which screen they're on).
+2. Backend checks: how many otps rows exist for this user_id + purpose in the last hour? If 3 or more, return 429.
+3. Backend invalidates any existing unexpired OTP for this user+purpose (deletes it, or marks it used), since "new request cancels the old one."
+4. Backend generates a random 6-digit code, e.g. using Python's `secrets` module, not the regular `random` module, since `secrets` is cryptographically secure, important for anything security-related.
+5. Backend hashes the code (same `pwd_context.hash()` function you already have, it works on any string, not just passwords).
+6. Backend inserts a new row into otps: user_id, purpose, code_hash, expires_at = now + 10 minutes, attempts = 0.
+7. Backend sends the email via SMTP, with the PLAIN code (never the hash) in the email body.
+8. Backend returns 200.
+
+## POST /otp/verify
+Verifies a 6-digit OTP code for a given purpose. On success, either confirms signup verification or allows password reset to proceed.
+
+**Request body:**
+```json
+{
+  "email": "string",
+  "purpose": "signup_verification | password_reset",
+  "code": "string"
+}
+```
+
+**Response body (success):**
+```json
+{
+  "message": "Code verified",
+  "reset_token": "temporary-token-if-purpose-is-password-reset"
+}
+```
+
+**Status codes:**
+- `200 OK`: code verified successfully
+- `401 Unauthorized`: code is wrong, or doesn't exist, or already expired
+- `429 Too Many Requests`: this code has already had 5 wrong attempts, it's now cancelled, request a new one
+
+**Working:**
+1. User submits their email, purpose, and the 6-digit code they received.
+2. Backend fetches the most recent otps row for this user_id + purpose.
+3. Check: does a row exist at all, and has expires_at not yet passed? If either fails, return 401 generic "code is invalid or expired."
+4. Check: has attempts already reached 5? If so, return 429, the code is cancelled, they need to request a new one via /otp/request.
+5. Backend compares the submitted code against code_hash using pwd_context.verify() (same function you use for passwords, since you hashed the OTP the same way).
+6. If it doesn't match: increment attempts by 1, return 401.
+7. If it matches: this code is now "used", delete this otps row (or mark it used) so it can never be reused, then proceed.
+8. If purpose was signup_verification: mark the user's email as verified (you'd need an is_email_verified boolean on users, or just proceed to finish workspace creation if that's how your signup flow works).
+9. If purpose was password_reset: issue a short-lived, separate token (not a full JWT, just a temporary proof that this person verified ownership of the email) that the frontend uses on the NEXT request, actually setting the new password.
