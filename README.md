@@ -336,18 +336,20 @@ See [`schema_design.md`](schema_design.md) for the full schema with constraints 
 
 | Action | Admin | Coordinator | Member | Viewer |
 |--------|-------|-------------|--------|--------|
-| Invite / disable users | yes | — | — | — |
-| Create workspace | — | yes | — | — |
-| Add people to workspace | — | yes (own) | — | — |
-| Create link | — | yes | yes | — |
-| Edit / delete link | — | any in workspace | own only | — |
-| Share link with Viewer | — | yes | own only | — |
-| See click stats | — | yes | yes | yes |
-| Restore from trash | — | yes | own only | — |
-| Generate reports | — | yes | yes | — |
-| View notifications | yes | yes | yes | yes |
-| View email logs | yes (admin only) | — | — | — |
-| Retry failed emails | yes (admin only) | — | — | — |
+| Invite / disable users, change company role | ✓ | — | — | — |
+| Create workspace | ✓ | ✓ | — | — |
+| Add / remove people in a workspace | ✓ | ✓ (own workspaces) | — | — |
+| See links in a workspace | ✓ | ✓ | ✓ (member of it) | ✓ (member of it) |
+| Create link | ✓ | ✓ | ✓ | — |
+| Edit / delete link | ✓ | ✓ any in workspace | Own links only | — |
+| Share one link with a Viewer (Option B) | ✓ | ✓ | Own links only | — |
+| Restore from Trash | ✓ | ✓ | Own links only | — |
+| See click stats / export CSV | ✓ | ✓ | ✓ | ✓ |
+| Generate reports (background) | ✓ | ✓ any workspace | ✓ workspaces they're in | ✓ what they can see |
+| Notifications and preferences | ✓ | ✓ | ✓ | ✓ |
+| Email log, retry failed emails | ✓ | — | — | — |
+
+> **Note:** Admins get implicit coordinator access in every workspace (enforced in `permissions.require_workspace_access`). RBAC is enforced at three layers: UI hides actions → API returns 403 → DB queries scope by tenant.
 
 ## Tech stack
 
