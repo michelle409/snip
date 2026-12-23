@@ -23,7 +23,7 @@ A SaaS URL shortener where companies sign up by email domain, organize links in 
 
 **Workspaces and links**
 - Coordinators create workspaces and manage people
-- Short link creation with auto-generated 7-char base62 codes or custom aliases
+- Short link creation with auto-generated 6-char base36 codes or custom aliases
 - Destination URL editable anytime (short code never changes, QR stays valid)
 - Soft delete with 30-day auto-purge via delayed RabbitMQ message (deleted links return 410 Gone)
 - Per-link sharing with individual Viewers (Option B, with expiry)
@@ -125,7 +125,7 @@ graph TB
 | Routes | `app/api/v1/endpoints/` | Request validation, HTTP responses |
 | Services | `app/services/` | Business logic (cache, OTP, email, QR, rate limiting, RabbitMQ) |
 | Workers | `app/workers/` | Queue consumers (clicks, reports, email, notifications, audit, trash) |
-| Models | `app/models/` | SQLAlchemy ORM (15 tables) |
+| Models | `app/models/` | SQLAlchemy ORM (16 models, 17 tables) |
 | Schemas | `app/schemas/` | Pydantic request/response validation |
 | Core | `app/core/` | Config, security (JWT, bcrypt), permissions, dependencies, idempotency |
 | Database | `app/database/` | Async engine, session factory |
@@ -231,7 +231,7 @@ sequenceDiagram
     U->>API: POST /workspaces/{id}/links {destination_url}
     API->>API: check RBAC (member+ in workspace)
     API->>API: check Idempotency-Key (if present)
-    API->>API: generate 7-char base62 code
+    API->>API: generate 6-char base36 code
     API->>DB: INSERT link row
     API->>DB: COMMIT
     API->>R: HSET link:{code} (destination, preview, rate limits)
@@ -322,13 +322,13 @@ email retry chain:
 
 ## Data model
 
-15 tables in four groups:
+**17 tables** in three groups — 16 with an ORM class in `app/models/`, plus `processed_events`, which exists only as a migration because the workers insert into it with raw SQL for `ON CONFLICT DO NOTHING`.
 
 **Hierarchy:** `tenants` → `users` + `workspaces` → `workspace_memberships` → `links` → `clicks` + `link_shares`
 
-**Auth machinery:** `otps`, `magic_link_tokens`, `audit_logs`
+**Auth machinery:** `otps`, `magic_link_tokens`, `audit_log`
 
-**Queue infrastructure:** `processed_events`, `reports`, `notifications`, `notification_prefs`, `email_log`, `idempotency_keys`
+**Queue infrastructure:** `processed_events`, `reports`, `notifications`, `notification_prefs`, `email_log`, `idempotency_keys`, `event_log`
 
 See [`schema_design.md`](schema_design.md) for the full schema with constraints and design rationale.
 
@@ -454,7 +454,7 @@ application/
 │   │   ├── dependencies.py              # get_current_user (JWT decode + DB check)
 │   │   ├── permissions.py               # RBAC enforcement
 │   │   └── idempotency.py               # Idempotency-Key header dependency
-│   ├── models/                          # 15 SQLAlchemy models
+│   ├── models/                          # 16 SQLAlchemy models
 │   ├── schemas/                         # Pydantic request/response models
 │   ├── services/
 │   │   ├── cache.py                     # Redis dual-write (cache_link, check_and_redirect)
